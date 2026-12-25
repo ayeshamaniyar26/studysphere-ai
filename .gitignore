@@ -44,3 +44,11 @@ logs/
 # Uploaded files
 uploads/
 temp/
+.models/
+*.mp3
+temp_*
+data/
+test.png
+.pytest_cache/
+.ruff_cache/
+.streamlit/secrets.toml

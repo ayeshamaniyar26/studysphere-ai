@@ -1,565 +1,466 @@
+"""StudySphere's Streamlit entry point."""
+
+import re
+from hashlib import sha256
+from html import escape
+from pathlib import Path
+
 import streamlit as st
+
+from modules import study_views as views
+from modules.gemini_processor import setting
 from modules.rag_pipeline import RAGPipeline
-from modules.utils import TTSManager, format_quiz_questions, format_flashcards, clean_extracted_text, get_daily_quote, QuizTimer, PomodoroTimer
-import webbrowser
+from modules.text_processing import StudyError
+from modules.theme import appearance, hero
+from modules.utils import (
+    PomodoroTimer,
+    QuizTimer,
+    TTSManager,
+    copy_to_clipboard,
+    get_daily_quote,
+)
 
-# ==================== Page Configuration ====================
 st.set_page_config(
-    page_title="StudySphere AI - Your 360° Learning Companion",
-    page_icon="🎓",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    page_title="StudySphere AI · Study workspace", page_icon="📚", layout="wide"
 )
+S = st.session_state
+if "pipeline" not in S:
+    S.pipeline = RAGPipeline()
+    S.pomodoro = PomodoroTimer()
+    S.results = {}
+    S.docs = {}
+    S.chat = []
+    S.version = 0
+    S.audio = {}
+pipeline = S.pipeline
+store = pipeline.vector_store
 
-# ==================== Custom CSS ====================
-st.markdown("""
-<style>
-    .main-header {
-        text-align: center;
-        padding: 2rem;
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        border-radius: 10px;
-        color: white;
-        margin-bottom: 2rem;
-    }
-    .stat-box {
-        padding: 1rem;
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        border-radius: 8px;
-        color: white;
-        text-align: center;
-    }
-    .quote-box {
-        padding: 1.5rem;
-        background: #f0f7ff;
-        border-left: 4px solid #667eea;
-        border-radius: 8px;
-        font-style: italic;
-        margin: 1rem 0;
-    }
-</style>
-""", unsafe_allow_html=True)
 
-# ==================== Initialize ====================
-if 'pipeline' not in st.session_state:
-    st.session_state.pipeline = RAGPipeline()
+def attempt(fn):
+    try:
+        with st.spinner("Working on your material…"):
+            return fn()
+    except StudyError as exc:
+        st.error(str(exc))
 
-if 'tts_manager' not in st.session_state:
-    st.session_state.tts_manager = TTSManager()
 
-pipeline = st.session_state.pipeline
-tts = st.session_state.tts_manager
-
-# ==================== Header ====================
-st.markdown("""
-<div class="main-header">
-    <h1>🎓 StudySphere AI</h1>
-    <h3>Your 360° Learning Companion</h3>
-    <p>Transform any study material into powerful learning tools with AI</p>
-</div>
-""", unsafe_allow_html=True)
-
-# ==================== Sidebar ====================
-with st.sidebar:
-    st.header("📚 Knowledge Base")
-    
-    stats = pipeline.get_vectorstore_stats()
-    st.markdown(f"""
-    <div class="stat-box">
-        <h2>{stats['total_chunks']}</h2>
-        <p>Chunks in Knowledge Base</p>
-    </div>
-    """, unsafe_allow_html=True)
-    
-    st.divider()
-    
-    if st.button("🗑️ Clear Knowledge Base", type="secondary"):
-        if pipeline.clear_vectorstore():
-            st.success("✅ Knowledge base cleared!")
-            st.rerun()
-    
-    st.divider()
-    
-    # Daily Quote
-    st.subheader("💡 Daily Motivation")
-    with st.spinner("Loading quote..."):
-        daily_quote = get_daily_quote()
-    st.markdown(f'<div class="quote-box">{daily_quote}</div>', unsafe_allow_html=True)
-    
-    st.divider()
-    
-    # Pomodoro Timer
-    st.subheader("⏱️ Study Timer (Pomodoro)")
-    
-    if 'pomodoro' not in st.session_state:
-        st.session_state.pomodoro = PomodoroTimer(work_minutes=25, break_minutes=5)
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("▶️ Start", use_container_width=True):
-            st.session_state.pomodoro.start_session()
-            st.rerun()
-    with col2:
-        if st.button("⏹️ Reset", use_container_width=True):
-            if 'pomodoro_start' in st.session_state:
-                del st.session_state.pomodoro_start
-            if 'pomodoro_type' in st.session_state:
-                del st.session_state.pomodoro_type
-            st.rerun()
-    
-    if 'pomodoro_start' in st.session_state:
-        st.session_state.pomodoro.display()
-    
-    st.divider()
-    
-    # Educational URL Analyzer
-    st.subheader("🔗 URL Analyzer")
-    
-    url_input = st.text_input("Paste YouTube or Website URL:", placeholder="https://...")
-    
-    if st.button("🧠 Analyze URL", use_container_width=True) and url_input:
-        with st.spinner("🔍 Analyzing URL..."):
-            analysis = pipeline.gemini.analyze_url(url_input)
-            st.session_state.url_analysis = analysis
-    
-    if 'url_analysis' in st.session_state:
-        with st.expander("📊 URL Analysis Result", expanded=True):
-            st.markdown(st.session_state.url_analysis)
-            
-            if st.button("🔊 Listen", key="speak_url"):
-                tts.speak(st.session_state.url_analysis)
-    
-    st.divider()
-    
-    st.markdown("**Quick Links:**")
-    if st.button("📺 YouTube", use_container_width=True):
-        webbrowser.open("https://youtube.com")
-
-# ==================== Main Content ====================
-st.header("📤 Upload Study Materials")
-
-upload_mode = st.radio(
-    "Upload Mode:",
-    ["Single File", "Multiple Files"],
-    horizontal=True
-)
-
-if upload_mode == "Single File":
-    uploaded_file = st.file_uploader(
-        "Choose a file",
-        type=["pdf", "docx", "pptx", "txt", "png", "jpg", "jpeg"],
-        help="Upload PDF, DOCX, PPTX, TXT, or image files"
+def show(text):
+    st.html(
+        '<div class="ss-panel" style="white-space:pre-wrap">'
+        + re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", escape(text))
+        + "</div>"
     )
-    uploaded_files = [uploaded_file] if uploaded_file else []
-else:
-    uploaded_files = st.file_uploader(
-        "Choose multiple files",
+
+
+def actions(text, key, feedback=False):
+    with st.container(horizontal=True):
+        if st.button("Listen", key="listen" + key):
+            audio = attempt(lambda: TTSManager().audio(text))
+            if audio:
+                S.audio[key] = (text, audio)
+        copy = st.button("Copy text", key="copy" + key)
+        if feedback:
+            st.feedback("thumbs", key="rate" + key + sha256(text.encode()).hexdigest())
+    if copy:
+        copy_to_clipboard(text)
+    if S.audio.get(key, (None,))[0] == text:
+        st.audio(S.audio[key][1], format="audio/mp3")
+
+
+@st.fragment(run_every=1)
+def clock():
+    timer = S.pomodoro
+    st.html(
+        f'<div class="ss-caption">{"Focus" if timer.focus else "Break"} timer</div><div style="font-size:2rem;font-weight:700;color:var(--ink)">{timer.format_time()}</div>'
+    )
+    if timer.is_expired():
+        st.info("Time for a break." if timer.focus else "Ready to focus?")
+    with st.container(horizontal=True):
+        if st.button("Next phase" if timer.start_time else "Start", key="start"):
+            if timer.start_time:
+                timer.advance()
+            else:
+                timer.start()
+            st.rerun(scope="fragment")
+        if st.button("Reset", key="reset"):
+            S.pomodoro = PomodoroTimer()
+            st.rerun(scope="fragment")
+
+
+with st.sidebar:
+    st.html(
+        '<div class="ss-brand"><span class="ss-orbit">✧</span> StudySphere AI</div>'
+    )
+appearance()
+st.html(views.STYLE)
+with st.sidebar:
+    engine = st.radio(
+        "AI engine",
+        ["Groq", "Gemini"],
+        horizontal=True,
+        index=int(setting("LLM_BACKEND", "groq").lower() == "gemini"),
+    )
+    pipeline.gemini.backend = engine.lower()
+    if not pipeline.gemini.api_key:
+        st.warning(
+            f"No {engine} key. Add it in .env or Secrets to generate study tools."
+        )
+    st.divider()
+    st.html(
+        f'<div class="ss-caption">Knowledge base</div><b>{store.get_count()} section{"s" if store.get_count() != 1 else ""} · {len(store.sources)} document{"s" if len(store.sources) != 1 else ""}</b>'
+    )
+    st.caption(store.backend)
+    if st.button("Clear knowledge base", disabled=not store.get_count()):
+        pipeline.clear_vectorstore()
+        S.chat = []
+        S.audio = {}
+        S.results.pop("search", None)
+        st.rerun()
+    st.divider()
+    clock()
+    st.divider()
+    st.html('<div class="ss-caption">Daily study tip</div>')
+    st.write(get_daily_quote())
+    st.link_button("Open YouTube", "https://www.youtube.com/")
+    st.caption(
+        "Uploads stay in this session. AI sends excerpts to the selected provider. Listen sends up to 2,500 characters to Google speech services."
+    )
+
+hero()
+entry = st.radio(
+    "Material",
+    ["Upload files", "Web or YouTube", "Paste notes"],
+    horizontal=True,
+    label_visibility="collapsed",
+)
+docs = {}
+if entry == "Upload files":
+    uploads = st.file_uploader(
+        "Study materials",
         type=["pdf", "docx", "pptx", "txt", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
-        help="Upload multiple files at once"
+        max_upload_size=20,
+        help="One or more files. Maximum 20 MB each, 40 MB total.",
     )
+    cleanup = (
+        st.checkbox("Remove repeated PDF headers, footers and page labels")
+        if any(f.name.lower().endswith(".pdf") for f in uploads)
+        else False
+    )
+    if sum(f.size for f in uploads) > 40 * 1024**2 or len(uploads) > 12:
+        st.error("Choose up to 12 files totaling at most 40 MB.")
+    else:
+        for f in uploads:
+            data = f.getvalue()
+            key = (sha256(data).hexdigest(), cleanup)
+            if key in docs:
+                st.caption("Skipped a duplicate upload.")
+                continue
+            if key in S.docs:
+                text = S.docs[key][1]
+            else:
+                text = attempt(
+                    lambda f=f, data=data: pipeline.loader.extract(
+                        f.name, data, cleanup
+                    )
+                )
+            if text:
+                docs[key] = (f.name, text)
+                if Path(f.name).suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    with st.expander("Image and OCR · " + f.name):
+                        st.image(data, width=360)
+                        st.text(text)
+                        imgkey = "explain" + key[0]
+                        if st.button("Explain image text", key="btn" + imgkey):
+                            result = attempt(
+                                lambda text=text: pipeline.explain_image_content(text)
+                            )
+                            if result:
+                                S[imgkey] = result
+                        if S.get(imgkey):
+                            show(S[imgkey])
+                            actions(S[imgkey], imgkey)
+elif entry == "Paste notes":
+    notes = st.text_area(
+        "Your study notes",
+        height=160,
+        max_chars=100000,
+        placeholder="Paste a paragraph or lecture notes here…",
+    ).strip()
+    if notes:
+        docs[sha256(notes.encode()).hexdigest()] = ("Notes", notes)
+else:
+    url = st.text_input(
+        "Public webpage or YouTube video", placeholder="https://…"
+    ).strip()
+    lang = st.radio(
+        "Preferred captions", ["English", "Hindi", "Spanish", "French"], horizontal=True
+    )
+    if st.button("Analyze URL", type="primary"):
+        S.pop("link_result", None)
+        result = attempt(
+            lambda: pipeline.gemini.analyze_url(
+                url,
+                {"English": "en", "Hindi": "hi", "Spanish": "es", "French": "fr"}[lang],
+            )
+        )
+        if result:
+            S.link_result = (url, result)
+    if S.get("link_result") and S.link_result[0] == url:
+        result = S.link_result[1]
+        show(result)
+        actions(result, "web")
+        docs[sha256(result.encode()).hexdigest()] = ("Link summary", result)
 
-# Process uploaded files
-if uploaded_files:
-    has_image = any(f.type.startswith("image/") for f in uploaded_files)
-    
-    with st.spinner("🔄 Processing files..."):
-        if len(uploaded_files) == 1:
-            text = pipeline.process_single_file(uploaded_files[0])
+if docs != S.docs:
+    S.results = {}
+    S.chat = []
+    S.version += 1
+    S.audio = {}
+    S.docs = docs
+    pipeline.trace = []
+    for key in list(S):
+        if key.startswith("explain") and key[7:] not in [k[0] for k in docs]:
+            del S[key]
+R = S.results
+text = "\n\n".join(f"[{name}]\n{body}" for name, body in docs.values())
+if text:
+    with st.expander(
+        f"Preview · {len(docs)} material{'s' if len(docs) != 1 else ''} · {len(text.split()):,} words"
+    ):
+        st.html(views.preview(text))
+    if len(text) > 7000:
+        st.caption(
+            "Long material is sampled across sections for generation. Index it for full-document search."
+        )
+    if st.button("Add to knowledge base", type="primary"):
+        count = 0
+        for name, body in docs.values():
+            added = attempt(
+                lambda body=body, name=name: pipeline.add_to_vectorstore(body, name)
+            )
+            if added is None:
+                break
+            count += added
         else:
-            text = pipeline.process_multiple_files(uploaded_files)
-        
-        st.session_state.current_text = text
-        
-        if has_image:
-            st.session_state.uploaded_images = [f for f in uploaded_files if f.type.startswith("image/")]
-    
-    if text:
-        st.success(f"✅ Processed {len(uploaded_files)} file(s)")
-        
-        # ==================== IMAGE ANALYSIS (OCR + AI) ====================
-        if 'uploaded_images' in st.session_state and st.session_state.uploaded_images:
-            st.divider()
-            st.subheader("🖼️ Image Analysis (OCR + AI)")
-            
-            for img_file in st.session_state.uploaded_images:
-                with st.expander(f"📸 Analyze: {img_file.name}", expanded=True):
-                    col1, col2 = st.columns([1, 2])
-                    
-                    with col1:
-                        st.image(img_file, caption=img_file.name, use_container_width=True)
-                    
-                    with col2:
-                        if st.button(f"🤖 Explain Image (OCR + AI)", key=f"explain_{img_file.name}", use_container_width=True):
-                            with st.spinner("🔍 Extracting text and analyzing..."):
-                                explanation = pipeline.gemini.explain_image_with_ocr(img_file)
-                                
-                                if 'image_explanations' not in st.session_state:
-                                    st.session_state.image_explanations = {}
-                                st.session_state.image_explanations[img_file.name] = explanation
-                        
-                        if 'image_explanations' in st.session_state and img_file.name in st.session_state.image_explanations:
-                            explanation = st.session_state.image_explanations[img_file.name]
-                            
-                            st.markdown("### 📝 Analysis Result")
-                            st.info(explanation)
-                            
-                            col_a, col_b = st.columns(2)
-                            with col_a:
-                                if st.button("🔊 Listen", key=f"speak_img_{img_file.name}", use_container_width=True):
-                                    tts.speak(explanation)
-                            with col_b:
-                                if st.button("📋 Copy", key=f"copy_img_{img_file.name}", use_container_width=True):
-                                    st.code(explanation, language=None)
-                                    st.success("✅ Select & press Ctrl+C")
-        
-        st.divider()
-        
-        # Preview - ONLY for non-image files with cleanup option
-        if not has_image and text and "[IMAGE_CONTENT:" not in text:
-            with st.expander("👁️ Preview Extracted Text"):
-                # Text cleanup option
-                cleanup_mode = st.checkbox("🧹 Clean-up Mode (remove headers/footers)", value=False)
-                
-                if cleanup_mode:
-                    display_text = clean_extracted_text(text)
-                else:
-                    display_text = text
-                
-                # Fast preview - only first 500 characters
-                st.markdown("**Fast Preview (first 500 characters):**")
-                st.text_area(
-                    "Content Preview",
-                    display_text[:500] + ("..." if len(display_text) > 500 else ""),
-                    height=150,
-                    disabled=True
-                )
-                
-                # Show full text option
-                if st.checkbox("📄 Show Full Text", value=False):
-                    st.text_area("Full Text", display_text, height=400, disabled=True)
-        
-        # Add to Knowledge Base
-        st.divider()
-        
-        col1, col2 = st.columns([3, 1])
-        with col1:
-            st.subheader("🧠 Add to Knowledge Base (RAG)")
-            st.info("Add this document to the vector database for intelligent Q&A")
-        with col2:
-            st.write("")
-            st.write("")
-            if st.button("➕ Add to KB", type="primary"):
-                source_name = uploaded_files[0].name if len(uploaded_files) == 1 else "multiple_files"
-                pipeline.add_to_vectorstore(text, source_name)
-                st.rerun()
-        
-        st.divider()
-        
-        # ==================== Feature Tabs ====================
-        tab1, tab2, tab3, tab4, tab5 = st.tabs([
-            "📝 Summary", 
-            "❓ Quiz", 
-            "💡 Flashcards", 
-            "🧠 AI Tutor",
-            "🔍 Semantic Search"
-        ])
-        
-        # ==================== SUMMARY TAB ====================
-        with tab1:
-            st.header("📝 Generate Summary")
-            
-            col1, col2 = st.columns(2)
-            with col1:
-                summary_style = st.selectbox(
-                    "Summary Style",
-                    ["Short", "Long", "Bullet Points", "Exam-style"]
-                )
-            with col2:
-                summary_length = st.slider("Approximate Length (words)", 50, 500, 150)
-            
-            if st.button("✨ Generate Summary", key="gen_summary", use_container_width=True):
-                with st.spinner("🤖 Generating summary..."):
-                    summary = pipeline.generate_summary(text, summary_style, summary_length)
-                    st.session_state.current_summary = summary
-            
-            if 'current_summary' in st.session_state and st.session_state.current_summary:
-                summary = st.session_state.current_summary
-                
-                st.markdown("### 📄 Summary")
-                st.markdown(f"**Style:** {summary_style} | **Length:** ~{summary_length} words")
-                st.info(summary)
-                
-                col1, col2 = st.columns(2)
-                with col1:
-                    if st.button("🔊 Listen to Summary", key="speak_summary", use_container_width=True):
-                        tts.speak(summary)
-                with col2:
-                    if st.button("📋 Copy", key="copy_summary", use_container_width=True):
-                        st.code(summary, language=None)
-                        st.success("✅ Select & press Ctrl+C")
-                
-                st.markdown("---")
-                col3, col4 = st.columns(2)
-                with col3:
-                    if st.button("👍 Helpful", key="summary_like", use_container_width=True):
-                        st.success("Thanks for the feedback! 😊")
-                with col4:
-                    if st.button("👎 Not Helpful", key="summary_dislike", use_container_width=True):
-                        st.info("We'll improve! 💪")
-        
-        # ==================== QUIZ TAB WITH TIMER ====================
-        with tab2:
-            st.header("❓ Interactive Quiz")
-            
-            col1, col2 = st.columns(2)
-            with col1:
-                num_questions = st.slider("Number of Questions", 1, 10, 5)
-            with col2:
-                difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"])
-            
-            # Quiz Mode Selection
-            st.markdown("### ⏱️ Quiz Mode")
-            quiz_mode = st.radio(
-                "Select Mode:",
-                ["Practice Mode (No Timer)", "Exam Mode (Timed)"],
-                horizontal=True
+            S.notice = (
+                f"Added {count} sections."
+                if count
+                else "Already indexed in this session."
             )
-            
-            timer_duration = None
-            if quiz_mode == "Exam Mode (Timed)":
-                timer_duration = st.select_slider(
-                    "Timer Duration:",
-                    options=[2, 5, 10, 15, 20],
-                    value=10,
-                    help="Select quiz duration in minutes"
-                )
-                st.info(f"⏰ You'll have {timer_duration} minutes to complete the quiz")
-            
-            if st.button("🎯 Generate Quiz", key="gen_quiz"):
-                with st.spinner("🤖 Creating quiz questions..."):
-                    quiz_text = pipeline.generate_quiz(text, num_questions, difficulty)
-                    questions = format_quiz_questions(quiz_text)
-                    
-                    if questions:
-                        st.session_state.quiz_questions = questions
-                        st.session_state.quiz_score = 0
-                        st.session_state.quiz_answers = {}
-                        
-                        # Initialize timer if exam mode
-                        if timer_duration:
-                            st.session_state.quiz_timer = QuizTimer(timer_duration)
-                            st.session_state.quiz_timer.start()
-                            if 'quiz_start_time' in st.session_state:
-                                del st.session_state.quiz_start_time
-                        
-                        st.success(f"✅ Generated {len(questions)} questions!")
-                        st.rerun()
-            
-            # Display Timer if in Exam Mode
-            if 'quiz_timer' in st.session_state:
-                timer = st.session_state.quiz_timer
-                time_expired = timer.display()
-                
-                if time_expired:
-                    st.error("⏰ Time's up! Quiz auto-submitted.")
-                    st.session_state.quiz_time_expired = True
-            
-            # Display Quiz
-            if 'quiz_questions' in st.session_state and st.session_state.quiz_questions:
-                st.divider()
-                st.subheader("📊 Quiz Time!")
-                
-                # Check if time expired
-                time_expired = st.session_state.get('quiz_time_expired', False)
-                
-                for idx, q in enumerate(st.session_state.quiz_questions):
-                    st.markdown(f"### Question {idx + 1}")
-                    st.markdown(f"**{q['question']}**")
-                    
-                    answer_key = f"q_{idx}"
-                    
-                    # Disable options if time expired
-                    if time_expired:
-                        st.warning("⏰ Time expired - answers locked")
-                        if answer_key in st.session_state:
-                            st.info(f"Your answer: {st.session_state[answer_key]}")
-                    else:
-                        selected = st.radio(
-                            "Select your answer:",
-                            q['options'],
-                            key=answer_key,
-                            label_visibility="collapsed"
-                        )
-                    
-                    if st.button(f"Check Answer ✓", key=f"check_{idx}", disabled=time_expired):
-                        if answer_key not in st.session_state:
-                            st.warning("Please select an answer first!")
-                        else:
-                            selected = st.session_state[answer_key]
-                            correct_letter = q['answer'][0] if q['answer'] else ""
-                            selected_letter = selected[0] if selected else ""
-                            
-                            if selected_letter == correct_letter:
-                                st.success(f"✅ Correct! {q['explanation']}")
-                                st.session_state.quiz_answers[idx] = True
-                            else:
-                                st.error(f"❌ Wrong! Correct answer: {q['answer']}")
-                                st.info(f"💡 {q['explanation']}")
-                                st.session_state.quiz_answers[idx] = False
-                    
-                    st.divider()
-                
-                # Calculate score
-                score = sum(1 for v in st.session_state.quiz_answers.values() if v)
-                total = len(st.session_state.quiz_questions)
-                percentage = (score / total * 100) if total > 0 else 0
-                
-                st.markdown(f"""
-                <div class="stat-box">
-                    <h2>Score: {score}/{total}</h2>
-                    <p>{percentage:.1f}% Correct</p>
-                </div>
-                """, unsafe_allow_html=True)
-                
-                # Reset quiz button
-                if st.button("🔄 New Quiz", key="reset_quiz"):
-                    keys_to_delete = ['quiz_questions', 'quiz_answers', 'quiz_timer', 'quiz_start_time', 'quiz_time_expired']
-                    for key in keys_to_delete:
-                        if key in st.session_state:
-                            del st.session_state[key]
-                    st.rerun()
-        
-        # ==================== FLASHCARDS TAB ====================
-        with tab3:
-            st.header("💡 Study Flashcards")
-            
-            num_cards = st.slider("Number of Flashcards", 5, 20, 10)
-            
-            if st.button("🎴 Generate Flashcards", key="gen_flashcards"):
-                with st.spinner("🤖 Creating flashcards..."):
-                    flashcard_text = pipeline.generate_flashcards(text, num_cards)
-                    cards = format_flashcards(flashcard_text)
-                    
-                    if cards:
-                        st.session_state.flashcards = cards
-                        st.success(f"✅ Generated {len(cards)} flashcards!")
-            
-            if 'flashcards' in st.session_state and st.session_state.flashcards:
-                st.divider()
-                st.subheader(f"📚 {len(st.session_state.flashcards)} Flashcards")
-                
-                # Progress tracker
-                if 'cards_studied' not in st.session_state:
-                    st.session_state.cards_studied = set()
-                
-                progress = len(st.session_state.cards_studied) / len(st.session_state.flashcards)
-                st.progress(progress, text=f"Progress: {len(st.session_state.cards_studied)}/{len(st.session_state.flashcards)} cards studied")
-                
-                cols = st.columns(3)
-                for idx, card in enumerate(st.session_state.flashcards):
-                    with cols[idx % 3]:
-                        with st.expander(f"🎴 Card {idx + 1}", expanded=False):
-                            st.markdown(f"**Q:** {card['question']}")
-                            st.markdown(f"**A:** {card['answer']}")
-                            
-                            # Mark as studied
-                            if st.checkbox("✅ Studied", key=f"studied_{idx}"):
-                                st.session_state.cards_studied.add(idx)
-                            
-                            speech_text = f"Question: {card['question']}. Answer: {card['answer']}"
-                            
-                            if st.button("🔊 Listen", key=f"speak_card_{idx}", use_container_width=True):
-                                tts.speak(speech_text)
-        
-        # ==================== AI TUTOR TAB ====================
-        with tab4:
-            st.header("🧠 AI Tutor - Ask Questions")
-            
-            st.info("💡 Ask questions about your uploaded documents. The AI will use RAG to find relevant information!")
-            
-            use_rag = st.checkbox("🔍 Use RAG (Knowledge Base)", value=True, help="Search the knowledge base for context")
-            use_self_correction = st.checkbox("✨ Enable Self-Correction", value=True, help="Refine answers for better accuracy")
-            
-            user_question = st.text_area(
-                "Your Question:",
-                placeholder="E.g., What are the main concepts discussed in this document?",
-                height=100
+            st.rerun()
+    notice_slot = st.empty()
+    if S.get("notice"):
+        notice_slot.success(S.pop("notice"))
+if not text and not store.get_count():
+    st.html(
+        '<div class="ss-grid">'
+        + "".join(
+            f'<div class="ss-panel"><div class="ss-caption">0{i} / {label}</div><b>{title}</b>{detail}</div>'
+            for i, (label, title, detail) in enumerate(
+                [
+                    (
+                        "Review",
+                        "Summarize notes",
+                        "Choose a quick overview, key points or exam notes.",
+                    ),
+                    (
+                        "Practice",
+                        "Test your recall",
+                        "Create a timed quiz or work through flashcards.",
+                    ),
+                    (
+                        "Explore",
+                        "Ask your tutor",
+                        "Find supporting passages across your study materials.",
+                    ),
+                ],
+                1,
             )
-            
-            if st.button("🚀 Get Answer", type="primary", use_container_width=True):
-                if not user_question:
-                    st.warning("⚠️ Please enter a question!")
-                else:
-                    with st.spinner("🤖 Thinking..."):
-                        if use_rag and stats['total_chunks'] > 0:
-                            answer = pipeline.rag_query(user_question, use_self_correction)
-                        else:
-                            answer = pipeline.gemini.tutor_mode(user_question, text[:8000])
-                        
-                        st.session_state.current_answer = answer
-            
-            if 'current_answer' in st.session_state and st.session_state.current_answer:
-                answer = st.session_state.current_answer
-                
-                st.markdown("### 💬 Answer")
-                st.success(answer)
-                
-                col1, col2 = st.columns(2)
-                with col1:
-                    if st.button("🔊 Listen to Answer", key="speak_tutor", use_container_width=True):
-                        tts.speak(answer)
-                with col2:
-                    if st.button("📋 Copy", key="copy_tutor", use_container_width=True):
-                        st.code(answer, language=None)
-                        st.success("✅ Select & press Ctrl+C")
-                
-                st.markdown("---")
-                col3, col4 = st.columns(2)
-                with col3:
-                    if st.button("👍 Helpful", key="tutor_like", use_container_width=True):
-                        st.success("Thanks for the feedback! 😊")
-                with col4:
-                    if st.button("👎 Not Helpful", key="tutor_dislike", use_container_width=True):
-                        st.info("We'll improve! 💪")
-        
-        # ==================== SEMANTIC SEARCH TAB ====================
-        with tab5:
-            st.header("🔍 Semantic Search")
-            
-            st.info("Search through your knowledge base using natural language!")
-            
-            search_query = st.text_input(
-                "Search Query:",
-                placeholder="E.g., machine learning algorithms"
-            )
-            
-            top_k = st.slider("Number of Results", 1, 10, 5)
-            
-            if st.button("🔎 Search", type="primary"):
-                if not search_query:
-                    st.warning("⚠️ Please enter a search query!")
-                elif stats['total_chunks'] == 0:
-                    st.warning("⚠️ Knowledge base is empty. Upload and add documents first!")
-                else:
-                    with st.spinner("🔍 Searching..."):
-                        results = pipeline.semantic_search(search_query, top_k)
-                        
-                        if results:
-                            st.success(f"✅ Found {len(results)} relevant chunks")
-                            
-                            for idx, result in enumerate(results, 1):
-                                with st.expander(f"📄 Result {idx} - Relevance: {1 - result['distance']:.2%}"):
-                                    st.markdown(result['content'])
-                                    st.caption(f"Source: {result['metadata'].get('source', 'Unknown')}")
-                        else:
-                            st.warning("❌ No results found!")
+        )
+        + "</div>"
+    )
+    st.stop()
 
-# ==================== Footer ====================
-st.divider()
-st.markdown("""
-<div style='text-align: center; color: #666; padding: 2rem;'>
-    <p>🎓 <b>StudySphere AI</b> - Your 360° Learning Companion</p>
-    <p>Study smarter, not harder 💡</p>
-</div>
-""", unsafe_allow_html=True)
+summary, quiz, cards, tutor, search = st.tabs(
+    ["Summary", "Quiz", "Flashcards", "AI Tutor", "Semantic Search"]
+)
+with summary:
+    style = st.radio(
+        "Summary style",
+        ["Short", "Detailed", "Bullet points", "Exam-style"],
+        horizontal=True,
+    )
+    length = st.slider("Target words", 50, 500, 150, 25)
+    if st.button("Generate summary", type="primary", disabled=not text):
+        result = attempt(lambda: pipeline.generate_summary(text, style, length))
+        if result:
+            R["summary"] = (engine, style, result)
+    if R.get("summary"):
+        source, kind, result = R["summary"]
+        st.caption(source + " · " + kind)
+        show(result)
+        actions(result, "summary", True)
+
+
+@st.fragment(run_every=1)
+def exam_clock():
+    timer = R.get("timer")
+    if not timer:
+        return
+    if timer.is_expired():
+        st.warning("Time is up. Answers are locked.")
+        if not R.get("expired"):
+            R["expired"] = True
+            st.rerun()
+    else:
+        st.write("Time left · " + timer.format_time())
+
+
+with quiz:
+    n = st.slider("Questions", 1, 10, 5)
+    difficulty = st.radio("Difficulty", ["Easy", "Medium", "Hard"], horizontal=True)
+    timed = st.toggle("Timed exam")
+    if timed:
+        minutes = st.select_slider("Minutes", [2, 5, 10, 15, 20], value=10)
+    if st.button("Generate quiz", type="primary", disabled=not text):
+        questions = attempt(lambda: pipeline.generate_quiz(text, n, difficulty))
+        if questions:
+            S.version += 1
+            R.update(
+                quiz=questions,
+                answers={},
+                timer=QuizTimer(minutes) if timed else None,
+                expired=False,
+            )
+            if timed:
+                R["timer"].start()
+    if R.get("quiz"):
+        if R["timer"]:
+            exam_clock()
+        answers = R["answers"]
+        score = st.empty()
+        for i, item in enumerate(R["quiz"]):
+            locked = i in answers or bool(R["timer"] and R["timer"].is_expired())
+            st.text(f"{i + 1}. " + item["question"])
+            selected = st.radio(
+                "Choose one",
+                range(4),
+                format_func=lambda j, item=item: item["options"][j],
+                index=None,
+                key=f"choice{S.version}-{i}",
+                disabled=locked,
+                label_visibility="collapsed",
+            )
+            if st.button(
+                "Check answer", key=f"check{i}", disabled=locked or selected is None
+            ) and (not R["timer"] or not R["timer"].is_expired()):
+                answers[i] = selected
+                st.rerun()
+            if i in answers or locked:
+                correct = item["correct"]
+                st.write(
+                    "Correct"
+                    if answers.get(i) == correct
+                    else "Correct answer · " + item["options"][correct]
+                )
+                st.text(item["explanation"])
+        score.write(
+            f"Score · {sum(R['quiz'][i]['correct'] == v for i, v in answers.items())} / {len(R['quiz'])}"
+        )
+        if st.button("Reset quiz"):
+            for k in ("quiz", "answers", "timer", "expired"):
+                R.pop(k, None)
+            st.rerun()
+
+with cards:
+    count = st.slider("Cards", 5, 20, 10)
+    if st.button("Generate flashcards", type="primary", disabled=not text):
+        pack = attempt(lambda: pipeline.generate_flashcards(text, count))
+        if pack:
+            R.update(cards=pack, pos=0, studied=set(), flipped=False)
+    if R.get("cards"):
+        idx = R["pos"]
+        total = len(R["cards"])
+        card = R["cards"][idx]
+        st.html(views.deck(R))
+        with st.container(horizontal=True, key="deck_controls"):
+            if st.button("Previous", icon=":material/arrow_back:", disabled=idx == 0):
+                R.update(pos=idx - 1, flipped=False)
+                st.rerun()
+            if st.button("Flip card", icon=":material/sync:", type="primary"):
+                R["flipped"] = not R["flipped"]
+                st.rerun()
+            if st.button(
+                "Next", icon=":material/arrow_forward:", disabled=idx == total - 1
+            ):
+                R.update(pos=idx + 1, flipped=False)
+                st.rerun()
+            if st.button(
+                "Unmark" if idx in R["studied"] else "Mark studied",
+                icon=":material/check_circle:",
+            ):
+                R["studied"].symmetric_difference_update({idx})
+                st.rerun()
+            if st.button("Reset cards", icon=":material/restart_alt:"):
+                R.update(pos=0, studied=set(), flipped=False)
+                st.rerun()
+        actions(card["front"] + " " + card["back"], "cards")
+
+with tutor:
+    use = st.checkbox(
+        "Use knowledge base",
+        value=bool(store.get_count()),
+        disabled=not store.get_count(),
+        key="use" + str(bool(store.get_count())),
+    )
+    verify = st.checkbox(
+        "Self-correction · second search and answer review",
+        value=True,
+        disabled=not use,
+    )
+    question = st.text_input("Ask about your material", max_chars=600).strip()
+    if st.button("Get answer", type="primary"):
+        history = "\n".join(q + " " + a for q, a in S.chat[-2:])
+        if not question:
+            st.warning("Enter a question.")
+        else:
+            pipeline.trace = []
+            answer = attempt(
+                lambda: (
+                    pipeline.rag_query(question, verify, history)
+                    if use
+                    else pipeline.gemini.tutor_mode(
+                        question + "\nPrevious turns: " + history[-900:], text
+                    )
+                )
+            )
+            if answer:
+                S.chat.append((question, answer))
+                S.last_trace = list(pipeline.trace)
+    if S.chat:
+        for q, a in S.chat[-5:]:
+            st.html(views.conversation(q, a))
+        if S.get("last_trace"):
+            with st.expander("How this answer was built"):
+                for i, line in enumerate(S.last_trace, 1):
+                    st.html(
+                        f'<div class="ss-source"><span class="ss-id">{i}</span><span>{escape(line)}</span></div>'
+                    )
+        actions(S.chat[-1][1], "tutor", True)
+        if st.button("Clear conversation"):
+            S.chat = []
+            st.rerun()
+with search:
+    query = st.text_input("Search your knowledge base", max_chars=500).strip()
+    k = st.slider("Results", 1, 10, 5)
+    if st.button("Search", type="primary"):
+        R["search"] = attempt(lambda: pipeline.semantic_search(query, k))
+    if R.get("search") == []:
+        st.info("Add study material to the knowledge base before searching.")
+    for match in R.get("search") or []:
+        meta = match["metadata"]
+        st.text(
+            f"{meta['source']} · Section {meta['chunk']} · Cosine similarity {1 - match['distance']:.2f}"
+        )
+        show(match["content"])

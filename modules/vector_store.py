@@ -1,131 +1,142 @@
-import chromadb
-from chromadb.utils import embedding_functions
-import streamlit as st
-from typing import List, Dict
-import hashlib
+"""Session-specific Chroma collections. Share only the embedding model and DB client."""
+
+import weakref
+from functools import lru_cache
+from hashlib import sha256
+from threading import RLock
+from uuid import uuid4
+
+from .text_processing import StudyError
+
+_lock = RLock()
+
+
+@lru_cache(maxsize=1)
+def resources():
+    from .minilm import MiniLM
+
+    try:
+        import chromadb
+        from chromadb.errors import ChromaError
+    except ImportError:
+        return None, MiniLM(), RuntimeError
+    return chromadb.EphemeralClient(), MiniLM(), ChromaError
+
+
+def release(client, name):
+    from chromadb.errors import ChromaError
+
+    try:
+        client.delete_collection(name)
+    except (ChromaError, RuntimeError):
+        pass  # Shutdown or an already discarded session.
+
 
 class VectorStore:
     def __init__(self, collection_name="studysphere_docs"):
-        """Initialize ChromaDB with sentence transformers"""
-        self.client = chromadb.Client()
-        
-        # Use MiniLM for fast embeddings
-        self.embedding_function = embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name="all-MiniLM-L6-v2"
-        )
-        
-        try:
-            self.collection = self.client.get_collection(
-                name=collection_name,
-                embedding_function=self.embedding_function
-            )
-        except:
-            self.collection = self.client.create_collection(
-                name=collection_name,
-                embedding_function=self.embedding_function
-            )
-    
-    def chunk_text(self, text: str, chunk_size=500, overlap=50) -> List[str]:
-        """Split text into overlapping chunks"""
+        self.name = collection_name + "_" + uuid4().hex
+        self.backend = "Ready to index"
+        self.collection = None
+        self.sources = set()
+        self._release = None
+
+    def chunk_text(self, text, chunk_size=150, overlap=25):
+        if not 0 <= overlap < chunk_size:
+            raise StudyError("Invalid overlap.")
         words = text.split()
         chunks = []
-        
-        for i in range(0, len(words), chunk_size - overlap):
-            chunk = " ".join(words[i:i + chunk_size])
-            if chunk.strip():
-                chunks.append(chunk.strip())
-        
+        for start in range(0, len(words), chunk_size - overlap):
+            chunks.append(" ".join(words[start : start + chunk_size]))
+            if start + chunk_size >= len(words):
+                break
         return chunks
-    
-    def add_documents(self, text: str, source: str = "uploaded_file"):
-        """Add documents to vector store with chunking"""
+
+    def embed(self, docs):
+        import httpx
+
         try:
-            chunks = self.chunk_text(text)
-            
-            if not chunks:
-                st.warning("No text chunks created")
-                return 0
-            
-            # Create unique IDs using hash
-            ids = [hashlib.md5(f"{source}_{i}_{chunk[:50]}".encode()).hexdigest() 
-                   for i, chunk in enumerate(chunks)]
-            
-            # Add metadata
-            metadatas = [{"source": source, "chunk_id": i} for i in range(len(chunks))]
-            
-            # Add to collection in batches for speed
-            batch_size = 100
-            for i in range(0, len(chunks), batch_size):
-                batch_chunks = chunks[i:i + batch_size]
-                batch_ids = ids[i:i + batch_size]
-                batch_metadata = metadatas[i:i + batch_size]
-                
-                self.collection.add(
-                    documents=batch_chunks,
-                    ids=batch_ids,
-                    metadatas=batch_metadata
+            with _lock:
+                _, model, _ = resources()
+                return [v.tolist() for v in model(docs)]
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
+            raise StudyError(
+                "MiniLM could not load. Check the first-run download and local model cache."
+            ) from exc
+
+    def add_documents(self, text, source="document"):
+        digest = sha256(text.strip().encode()).hexdigest()
+        if not text.strip() or digest in self.sources:
+            return 0
+        chunks = self.chunk_text(text)
+        if self.get_count() + len(chunks) > 1200:
+            raise StudyError(
+                "Session limit is 1,200 chunks. Split the material or clear the library."
+            )
+        vectors = self.embed(chunks)
+        client, _, ChromaError = resources()
+        try:
+            if self.collection is None and client is None:
+                from .minilm import MemoryCollection
+
+                self.backend = "MiniLM · in-memory cosine search"
+                self.collection = MemoryCollection()
+            if self.collection is None:
+                self.backend = "MiniLM · ChromaDB"
+                self.collection = client.create_collection(
+                    self.name,
+                    metadata={"hnsw:space": "cosine"},
+                    embedding_function=None,
                 )
-            
-            return len(chunks)
-        
-        except Exception as e:
-            st.error(f"Error adding documents: {e}")
-            return 0
-    
-    def search(self, query: str, top_k: int = 5) -> List[Dict]:
-        """Semantic search for relevant chunks"""
-        try:
-            results = self.collection.query(
-                query_texts=[query],
-                n_results=top_k
+                self._release = weakref.finalize(self, release, client, self.name)
+                self._release.atexit = False
+            self.collection.upsert(
+                ids=[f"{digest}-{i}" for i in range(len(chunks))],
+                documents=chunks,
+                embeddings=vectors,
+                metadatas=[
+                    {"source": source, "chunk": i + 1} for i in range(len(chunks))
+                ],
             )
-            
-            if not results['documents'] or not results['documents'][0]:
-                return []
-            
-            # Format results
-            formatted_results = []
-            for i, doc in enumerate(results['documents'][0]):
-                formatted_results.append({
-                    'content': doc,
-                    'metadata': results['metadatas'][0][i] if results['metadatas'] else {},
-                    'distance': results['distances'][0][i] if results['distances'] else 0
-                })
-            
-            return formatted_results
-        
-        except Exception as e:
-            st.error(f"Search error: {e}")
-            return []
-    
-    def get_count(self) -> int:
-        """Get number of chunks in collection"""
-        try:
-            return self.collection.count()
-        except:
-            return 0
-    
+        except (ChromaError, ValueError, RuntimeError) as exc:
+            raise StudyError("Chroma could not store these sections.") from exc
+        self.sources.add(digest)
+        return len(chunks)
+
+    def get_count(self):
+        return self.collection.count() if self.collection is not None else 0
+
     def clear_collection(self):
-        """Clear all documents from collection"""
+        if self._release:
+            self._release()
+        self.__init__()
+        return True
+
+    def search(self, query, top_k=5):
+        if not query.strip():
+            raise StudyError("Enter a search term.")
+        if not self.get_count():
+            return []
+        _, _, ChromaError = resources()
         try:
-            # Delete and recreate collection
-            self.client.delete_collection(self.collection.name)
-            self.collection = self.client.create_collection(
-                name=self.collection.name,
-                embedding_function=self.embedding_function
+            result = self.collection.query(
+                query_embeddings=self.embed([query]),
+                n_results=min(self.get_count(), max(1, top_k)),
             )
-            return True
-        except Exception as e:
-            st.error(f"Error clearing collection: {e}")
-            return False
-    
-    def rag_retrieve(self, question: str, top_k: int = 3) -> str:
-        """Retrieve relevant context for RAG"""
-        results = self.search(question, top_k=top_k)
-        
-        if not results:
-            return ""
-        
-        # Combine top results
-        context = "\n\n".join([r['content'] for r in results])
-        return context
+        except (ChromaError, RuntimeError) as exc:
+            raise StudyError("Could not search this collection.") from exc
+        return [
+            {"content": d, "metadata": m, "distance": v}
+            for d, m, v in zip(
+                result["documents"][0], result["metadatas"][0], result["distances"][0]
+            )
+        ]
+
+    @staticmethod
+    def context(rows):
+        return "\n\n".join(
+            f"[{r['metadata']['source']} §{r['metadata']['chunk']}] {r['content']}"
+            for r in rows
+        )
+
+    def rag_retrieve(self, question, top_k=3):
+        return self.context(self.search(question, top_k))

@@ -1,108 +1,141 @@
-import os
-from PyPDF2 import PdfReader
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
 from docx import Document
-from pptx import Presentation
+from lxml.etree import XMLSyntaxError
 from PIL import Image
-import streamlit as st
+from pptx import Presentation
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+
+from .ocr_audio import read_image
+from .text_processing import StudyError, join_pages
+
 
 class FileLoader:
-    def __init__(self):
-        pass
-    
-    def load_pdf(self, file):
-        """Extract text from PDF"""
-        try:
-            reader = PdfReader(file)
-            text = ""
-            total_pages = len(reader.pages)
-            
-            # Limit to first 50 pages for speed
-            pages_to_read = min(total_pages, 50)
-            
-            for i in range(pages_to_read):
-                page_text = reader.pages[i].extract_text()
-                if page_text:
-                    text += page_text + "\n"
-            
-            if total_pages > 50:
-                st.info(f"📄 Processed first 50 of {total_pages} pages for faster performance")
-            
-            return text.strip()
-        except Exception as e:
-            st.error(f"Error reading PDF: {e}")
-            return ""
-    
+    def load_pdf(self, file, cleanup=False):
+        reader = PdfReader(file)
+        if reader.is_encrypted:
+            raise StudyError("Unlock the PDF before uploading.")
+        if len(reader.pages) > 150:
+            raise StudyError("Split this PDF into sections of 150 pages or fewer.")
+        pages = []
+        scans = 0
+        for i, page in enumerate(reader.pages):
+            text = page.extract_text() or ""
+            if not text.strip() and page.images.keys():
+                scans += 1
+                if scans > 12:
+                    raise StudyError(
+                        "Split scanned PDFs into groups of at most 12 pages."
+                    )
+                import pypdfium2 as pdfium
+
+                with pdfium.PdfDocument(file.getvalue()) as pdf:
+                    pg = pdf[i]
+                    scale = min(2, 2400 / max(pg.get_size()))
+                    bitmap = pg.render(scale=scale)
+                    text = read_image(bitmap.to_pil())
+                    bitmap.close()
+                    pg.close()
+            pages.append(text)
+        return join_pages(pages, cleanup)
+
+    @staticmethod
+    def table(table):
+        return "\n".join(
+            " | ".join(cell.text for cell in row.cells) for row in table.rows
+        )
+
     def load_docx(self, file):
-        """Extract text from DOCX"""
-        try:
-            doc = Document(file)
-            text = "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
-            return text.strip()
-        except Exception as e:
-            st.error(f"Error reading DOCX: {e}")
-            return ""
-    
+        doc = Document(file)
+        return "\n".join(
+            el.text if hasattr(el, "text") else self.table(el)
+            for el in doc.iter_inner_content()
+        )
+
     def load_pptx(self, file):
-        """Extract text from PPTX"""
-        try:
-            prs = Presentation(file)
-            text = ""
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text") and shape.text.strip():
-                        text += shape.text + "\n"
-            return text.strip()
-        except Exception as e:
-            st.error(f"Error reading PPTX: {e}")
-            return ""
-    
+        return "\n\n".join(
+            "\n".join(
+                self.table(shape.table)
+                if shape.has_table
+                else getattr(shape, "text", "")
+                for shape in slide.shapes
+            )
+            for slide in Presentation(file).slides
+        )
+
     def load_image(self, file):
-        """Process image - return placeholder text for Gemini Vision"""
-        try:
-            from PIL import Image
-            img = Image.open(file)
-            
-            # Store image info instead of OCR
-            st.info("📸 Image uploaded! AI will analyze the image content directly.")
-            
-            # Return a placeholder that signals we have an image
-            return f"[IMAGE_CONTENT: {file.name}]"
-            
-        except Exception as e:
-            st.error(f"Error loading image: {e}")
-            return ""
-    
+        with Image.open(file) as image:
+            return read_image(image)
+
     def load_txt(self, file):
-        """Load plain text file"""
+        data = file.read()
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return data.decode("utf-16")
+        if b"\x00" in data:
+            raise StudyError("Save the text as UTF-8 or UTF-16 with a byte-order mark.")
         try:
-            text = file.read().decode("utf-8")
-            return text.strip()
-        except Exception as e:
-            st.error(f"Error reading text file: {e}")
-            return ""
-    
-    def load_multiple_files(self, files):
-        """Load multiple files and combine text"""
-        combined_text = ""
-        
-        for file in files:
-            st.info(f"Processing: {file.name}")
-            
-            if file.type == "application/pdf":
-                text = self.load_pdf(file)
-            elif file.type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-                text = self.load_docx(file)
-            elif file.type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
-                text = self.load_pptx(file)
-            elif file.type.startswith("image/"):
-                text = self.load_image(file)
-            elif file.type == "text/plain":
-                text = self.load_txt(file)
+            return data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return data.decode("cp1252")
+
+    def extract(self, name, data, cleanup=False):
+        if not data:
+            raise StudyError("The file is empty.")
+        if len(data) > 20 * 1024**2:
+            raise StudyError("Each file must be 20 MB or smaller.")
+        ext = Path(name).suffix.lower()
+        stream = BytesIO(data)
+        try:
+            if ext in (".docx", ".pptx"):
+                with ZipFile(stream) as z:
+                    if sum(item.file_size for item in z.infolist()) > 80000000:
+                        raise StudyError("Office file expands beyond 80 MB.")
+                stream.seek(0)
+            if ext == ".pdf":
+                text = self.load_pdf(stream, cleanup)
+            elif ext == ".docx":
+                text = self.load_docx(stream)
+            elif ext == ".pptx":
+                text = self.load_pptx(stream)
+            elif ext == ".txt":
+                text = self.load_txt(stream)
+            elif ext in (".jpg", ".jpeg", ".png"):
+                text = self.load_image(stream)
             else:
-                st.warning(f"Unsupported file type: {file.type}")
-                continue
-            
-            if text:
-                combined_text += f"\n\n--- Content from {file.name} ---\n\n{text}"
-        
-        return combined_text.strip()
+                raise StudyError("Unsupported file type.")
+        except StudyError:
+            raise
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            RuntimeError,
+            BadZipFile,
+            PyPdfError,
+            XMLSyntaxError,
+            Image.DecompressionBombError,
+            EOFError,
+        ) as exc:
+            raise StudyError(
+                "Could not read this file. Check its format, encryption and OCR setup."
+            ) from exc
+        if not text.strip():
+            raise StudyError("No readable text was found.")
+        if len(text) > 1000000:
+            raise StudyError("Split this file into smaller sections.")
+        return text.strip()
+
+    def load_multiple_files(self, files):
+        unique = {}
+        for f in files:
+            data = f.getvalue()
+            key = sha256(data).digest()
+            if key not in unique:
+                unique[key] = self.extract(f.name, data)
+        return "\n\n".join(unique.values())

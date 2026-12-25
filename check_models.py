@@ -1,17 +1,13 @@
-import os
-import requests
+"""Run explicitly to test provider access. Never display credentials."""
 
-# Make sure your GEMINI_API_KEY is set in .env or environment variables
-from dotenv import load_dotenv
-load_dotenv()
+from modules.gemini_processor import GeminiProcessor
+from modules.text_processing import StudyError
 
-api_key = os.getenv("GEMINI_API_KEY")
-
-if not api_key:
-    raise ValueError("Gemini API key not found. Add GEMINI_API_KEY in your .env file.")
-
-url = "https://generativelanguage.googleapis.com/v1beta/models"
-headers = {"x-goog-api-key": api_key}
-
-response = requests.get(url, headers=headers)
-print(response.json())
+if __name__ == "__main__":
+    for backend in ("groq", "gemini"):
+        client = GeminiProcessor(backend)
+        try:
+            client.generate("Reply only with OK.")
+            print(backend, "live response received")
+        except StudyError as exc:
+            print(backend, exc)

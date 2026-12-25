@@ -1,10 +1,12 @@
+import pytest
 from PIL import Image
-import pytesseract
 
-# Path to tesseract.exe
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+from modules.ocr_audio import read_image
+from modules.text_processing import StudyError
 
 
-# Load and OCR an image (replace with your actual image)
-img = Image.open("test.png")
-print(pytesseract.image_to_string(img))
+def test_unavailable(monkeypatch):
+    monkeypatch.setenv("TESSERACT_CMD", "test")
+    monkeypatch.setattr("modules.ocr_audio.pytesseract.get_languages", lambda: [])
+    with pytest.raises(StudyError):
+        read_image(Image.new("RGB", (100, 100)))
